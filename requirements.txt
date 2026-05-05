@@ -1,0 +1,28 @@
+# ── Core Backend ──────────────────────────────────────────────
+fastapi==0.110.0
+uvicorn[standard]==0.29.0
+python-multipart==0.0.9      # for file uploads
+# ── ML / Model ────────────────────────────────────────────────
+torch>=2.0.0
+torchvision>=0.15.0
+transformers==4.37.2
+accelerate>=0.27.0
+https://github.com/openai/CLIP/archive/main.zip
+# ── Video processing ──────────────────────────────────────────
+opencv-python>=4.8.0
+Pillow>=10.0.0
+# ── NLP ───────────────────────────────────────────────────────
+ftfy
+regex
+# ── Database ──────────────────────────────────────────────────
+# SQLite is included in Python stdlib — no extra package needed
+# ── Frontend ──────────────────────────────────────────────────
+streamlit>=1.32.0
+requests>=2.31.0
+# ── Utilities ─────────────────────────────────────────────────
+numpy>=1.24.0
+pandas>=2.0.0
+tqdm>=4.66.0
+python-dotenv>=1.0.0
+# ── Firebase (optional logging) ───────────────────────────────
+firebase-admin>=6.4.0
