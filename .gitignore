@@ -19,8 +19,9 @@ env/
 # Model weights (large files)
 models/*.pt
 models/*.pth
+!models/vqa_model_generative.pt
 
-# Per-frame CLIP cache (generated during training)
+# Per-frame CLIP cache (generated during training — too large for git)
 models/frame_features.pt
 
 # Cache
