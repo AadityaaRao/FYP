@@ -153,6 +153,10 @@ class OptionScorer(nn.Module):
 
 def sample_frames(video_path: str, num_frames: int = 16) -> list[np.ndarray]:
     import cv2
+    # Suppress OpenCV warnings (like the swscaler invalid slice warnings)
+    os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
+    cv2.setLogLevel(0)
+
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open video: {video_path}")
@@ -160,18 +164,17 @@ def sample_frames(video_path: str, num_frames: int = 16) -> list[np.ndarray]:
     if total <= 0:
         cap.release()
         raise RuntimeError(f"No frames: {video_path}")
+    
     n = min(num_frames, total)
-    indices = set(np.linspace(0, total - 1, n).astype(int).tolist())
+    indices = np.linspace(0, total - 1, n).astype(int).tolist()
     frames = []
-    fid = 0
-    while True:
+    
+    for idx in indices:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ret, frame = cap.read()
-        if not ret:
-            break
-        if fid in indices:
-            import cv2 as cv
-            frames.append(cv.cvtColor(frame, cv.COLOR_BGR2RGB))
-        fid += 1
+        if ret and frame is not None:
+            frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            
     cap.release()
     if not frames:
         raise RuntimeError(f"No frames extracted: {video_path}")
