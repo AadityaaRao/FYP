@@ -209,11 +209,24 @@ def build_frame_cache(video_map: dict, clip_model, preprocess, device, num_frame
 # Dataset
 # ══════════════════════════════════════════════════════════════
 
+# ── Question type → Task routing label mapping ──
+# Maps NExT-QA question types to task indices for direct supervision
+TASK_TYPE_MAP = {
+    "CW": 0,  # Causal Why     → Action
+    "CH": 0,  # Causal How     → Action
+    "TN": 1,  # Temporal Next  → Tracking
+    "TP": 1,  # Temporal Prev  → Tracking
+    "TC": 1,  # Temporal Conc  → Tracking
+    "DC": 2,  # Descriptive Count    → Scene
+    "DL": 2,  # Descriptive Location → Scene
+    "DO": 2,  # Descriptive Other    → Scene
+}
+
 class NExTQAGenerativeDataset(Dataset):
     """
     NExT-QA dataset for generative training.
-    Returns: (video_id, question_text, answer_text)
-    No MCQ options — just the correct answer string.
+    Returns: (video_id, question_text, answer_text, task_label)
+    task_label: 0=Action, 1=Tracking, 2=Scene
     """
     def __init__(self, csv_path: str, available_ids: set, max_samples: int = 0):
         full_data = pd.read_csv(csv_path)
@@ -235,7 +248,9 @@ class NExTQAGenerativeDataset(Dataset):
         question = str(row["question"])
         answer_idx = int(row["answer"])
         answer_text = str(row[f"a{answer_idx}"])
-        return video_id, question, answer_text
+        q_type = str(row.get("type", "DO"))
+        task_label = TASK_TYPE_MAP.get(q_type, 2)  # Default to Scene
+        return video_id, question, answer_text, task_label
 
 # ══════════════════════════════════════════════════════════════
 # Collate Function
@@ -250,7 +265,7 @@ def make_collate_fn(frame_cache, q_tokenizer, q_model, phi2_tokenizer, device, m
       4. Tokenizes target text for Phi-2 LM loss
     """
     def collate_fn(batch):
-        video_ids, questions, answers = zip(*batch)
+        video_ids, questions, answers, task_labels = zip(*batch)
         B = len(batch)
 
         # ── 1. Video features: per-frame → pooled (with gradients) ──
@@ -283,11 +298,15 @@ def make_collate_fn(frame_cache, q_tokenizer, q_model, phi2_tokenizer, device, m
             truncation=True, max_length=max_seq_len, padding="max_length",
         )
 
+        # ── 4. Task routing labels (direct supervision) ──
+        task_labels_tensor = torch.tensor(list(task_labels), dtype=torch.long)
+
         return {
             "video_feat": video_feat,       # (B, 512) — has gradients via pooling
             "q_feat": q_feat,               # (B, 768) — detached (DistilBERT frozen)
             "input_ids": enc.input_ids,     # (B, T)
             "attn_mask": enc.attention_mask, # (B, T)
+            "task_labels": task_labels_tensor, # (B,) — 0=Action, 1=Tracking, 2=Scene
         }
 
     return collate_fn
@@ -297,17 +316,18 @@ def make_collate_fn(frame_cache, q_tokenizer, q_model, phi2_tokenizer, device, m
 # ══════════════════════════════════════════════════════════════
 
 def train_step(batch, vqaguider, projector, pooling, phi2, phi2_tokenizer,
-               optimizer, device, entropy_weight):
+               optimizer, device, routing_weight):
     """
-    Single training step with generative LM loss.
+    Single training step with generative LM loss + direct task routing supervision.
     Gradient flow: loss → Phi-2 (frozen) → prefix → projector → fusion_vec → vqaguider
-                   Also: loss → Phi-2 → prefix → projector → fusion_vec → vqaguider ← q_feat
+                   Also: routing_loss → task_planner (direct supervision)
                    And video_feat has gradients from pooling
     """
     video_feat = batch["video_feat"].to(device)   # (B, 512) — has grad from pooling
     q_feat     = batch["q_feat"].to(device)        # (B, 768)
     input_ids  = batch["input_ids"].to(device)     # (B, T)
     attn_mask  = batch["attn_mask"].to(device)     # (B, T)
+    task_labels = batch["task_labels"].to(device)   # (B,) — 0/1/2
     B = video_feat.size(0)
 
     # ── Forward: VQAGuiderCore ──
@@ -334,14 +354,13 @@ def train_step(batch, vqaguider, projector, pooling, phi2, phi2_tokenizer,
     outputs = phi2(inputs_embeds=inputs_embeds, attention_mask=attention_mask, labels=labels)
     lm_loss = outputs.loss
 
-    # ── Task routing entropy regularization ──
-    # Encourage non-uniform routing (prevent all-zero collapse)
-    # Maximize entropy = encourage diverse routing
-    tp_softmax = F.softmax(task_probs, dim=-1)
-    entropy = -torch.mean(torch.sum(tp_softmax * torch.log(tp_softmax + 1e-8), dim=-1))
-    entropy_loss = -entropy  # Negative because we MAXIMIZE entropy (minimize -entropy)
+    # ── Direct task routing supervision ──
+    # Use the question type labels from NExT-QA to directly train the task planner
+    # task_probs are sigmoid-activated, so we need logits for cross-entropy
+    task_logits = vqaguider.task_planner(q_feat)  # (B, 3) — raw logits
+    routing_loss = F.cross_entropy(task_logits, task_labels)
 
-    total_loss = lm_loss + entropy_weight * entropy_loss
+    total_loss = lm_loss + routing_weight * routing_loss
 
     optimizer.zero_grad()
     total_loss.backward()
@@ -351,7 +370,7 @@ def train_step(batch, vqaguider, projector, pooling, phi2, phi2_tokenizer,
     )
     optimizer.step()
 
-    return lm_loss.item(), entropy.item()
+    return lm_loss.item(), routing_loss.item()
 
 # ══════════════════════════════════════════════════════════════
 # Validation
@@ -530,18 +549,18 @@ def main():
 
         pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs}")
         for batch in pbar:
-            lm_loss, entropy = train_step(
+            lm_loss, routing_loss = train_step(
                 batch, vqaguider, projector, pooling, phi2, phi2_tokenizer,
                 optimizer, device, args.entropy_weight,
             )
             epoch_lm_loss += lm_loss
-            epoch_entropy += entropy
+            epoch_entropy += routing_loss
             n_batches += 1
-            pbar.set_postfix(lm_loss=f"{lm_loss:.4f}", entropy=f"{entropy:.3f}")
+            pbar.set_postfix(lm_loss=f"{lm_loss:.4f}", routing=f"{routing_loss:.3f}")
 
         avg_lm = epoch_lm_loss / max(n_batches, 1)
-        avg_ent = epoch_entropy / max(n_batches, 1)
-        print(f"Epoch {epoch+1:3d}/{args.epochs} │ LM Loss: {avg_lm:.4f} │ Entropy: {avg_ent:.3f}")
+        avg_route = epoch_entropy / max(n_batches, 1)
+        print(f"Epoch {epoch+1:3d}/{args.epochs} │ LM Loss: {avg_lm:.4f} │ Routing Loss: {avg_route:.3f}")
 
         # ── Validation ──
         if (epoch + 1) % args.val_every == 0 or (epoch + 1) == args.epochs:
